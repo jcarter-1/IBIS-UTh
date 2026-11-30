@@ -154,8 +154,19 @@ class IBIS_bounds_and_Uncertainties:
         return self.ages, self.uncertainties
 
     def Maximum_Age(self):
-        if self.ages is not None:
-            self.max_age = self.ages[-1] + 5*self.uncertainties[-1]
+
+        if self.ages is None:
+            self.Age_Calc_NoInitialTh()
+
+        upper = self.ages + 5 * self.uncertainties
+
+        valid = np.isfinite(upper)
+
+        if not np.any(valid):
+            raise ValueError("No finite age bounds.")
+
+        self.max_age = float(np.max(upper[valid]))
+
         return self.max_age
 
     def Get_Bounds(self): 

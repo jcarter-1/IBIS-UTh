@@ -99,7 +99,8 @@ class IBIS:
         self.config = IBIS_Configuration.IBIS_Configuration_Class(self.filepath, self.meta)
        
         # Get refined dataset
-        self.df_reduced = self.config.Get_Measured_Ratios()
+        self.df_reduced = (self.config.Get_Measured_Ratios().sort_values("Depths", kind="stable").reset_index(drop=True))\
+        
         self.quick_data_check()
 
         # Kdes_filepath
@@ -746,76 +747,360 @@ class IBIS:
                                                         
         return U_age_median, (U_age_err_low, U_age_err_high)
 
-    def Run_MCMC_Strat(self): 
-        u_ages_file =  self.save_dir / f'{self.sample_name}_ibis_summary.csv'
-        import pandas as pd
+    def Run_MCMC_Strat(self, progress=True):
 
-        if os.path.exists(u_ages_file): 
-            print(f"File '{u_ages_file}' exists. Skipping initial MCMC and running stratigraphy MCMC directly. Sit Tight. Time for a cup of tea.")
-            self.U_series_ages, self.U_series_ages_err = self.Load_U_Series_Ages(u_ages_file)
-        else: 
-            print("Bayesian Ages Dont Exist Yet! Running IBIS Part1. Hold on...")
-            self.Run_MCMC()
+        self.Chain_strat_run = False
+
+        # --------------------------------------------------
+        # Load the IBIS Part 1 ages
+        # --------------------------------------------------
+
+        u_ages_file = (
+            self.save_dir
+            / f"{self.sample_name}_ibis_summary.csv"
+        )
+
+        if not u_ages_file.exists():
+
+            print("Running IBIS Part 1...")
+
+            if not self.Chain_run:
+                self.Run_MCMC()
+
             self.SaveSummary()
-            u_ages_file =  self.save_dir / f'{self.sample_name}_ibis_summary.csv'
-            if os.path.exists(u_ages_file):
-                print(f"File '{u_ages_file}' exists. Loading")
-            self.U_series_ages, self.U_series_ages_err = self.Load_U_Series_Ages(u_ages_file)
-    
-        U_ages = self.U_series_ages
-        U_ages_low = self.U_series_ages_err[0]
-        U_ages_high = self.U_series_ages_err[1]
+
+        if not u_ages_file.exists():
+            raise FileNotFoundError(u_ages_file)
+
+        print("Loading IBIS U-series ages.")
+
+        self.U_series_ages, self.U_series_ages_err = (
+            self.Load_U_Series_Ages(u_ages_file)
+        )
+
+        # --------------------------------------------------
+        # Ages and uncertainties
+        # --------------------------------------------------
+
+        ages = np.asarray(self.U_series_ages, float)
+
+        age_low = np.asarray(
+            self.U_series_ages_err[0], float
+        )
+
+        age_high = np.asarray(
+            self.U_series_ages_err[1], float
+        )
+
+        # --------------------------------------------------
+        # Depths and uncertainties
+        # Match the depth ordering used in IBIS Part 1
+        # --------------------------------------------------
+
+        depth = self.df_reduced["Depths"].to_numpy(float)
+
+        depth_error = self.df_reduced[
+            "Depths_err"
+        ].to_numpy(float)
+
+        order = np.argsort(depth)
+
+        depth = depth[order]
+        depth_error = depth_error[order]
+
+        if len(ages) != len(depth):
+            raise ValueError(
+                "Number of ages and depths do not match."
+            )
+
+        # Verify alignment if the saved summary contains depths
+        summary = pd.read_csv(u_ages_file)
+
+        for col in ("Depth_Meas", "Depths", "depth", "Depth"):
         
-        self.Ibis_Stratigraphy = IBIS_stratv2.IBIS_Strat2(U_ages,
-                                               U_ages_low,
-                                               U_ages_high,
-                                               self.df_reduced, 
-                                                self.sample_name,
-                                               self.Start_from_pickles, 
-                                               self.n_chains, 
-                                               iterations = self.MCMC_Strat_samples, 
-                                               burn_in = int(self.MCMC_Strat_samples)/2, 
-                                               resolution=self.meta.get("resolution", self.strat_resolution),
-                                                top_age=self.meta.get("top_age", None),
-                                                top_age_err=self.meta.get("top_age_err", None),
-                                                top_age_depth=self.meta.get("top_age_depth", None),
-                                                model_top_depth=self.meta.get("model_top_depth", None),
-                                                model_bottom_depth=self.meta.get("model_bottom_depth", None),
-                                                pad_frac=0.10,
-                                                sigma_extra=0.0,
-                                                smoothness_mu=self.meta.get("smoothness_mu", 1e-5),
-                                                smoothness_sigma=self.meta.get("smoothness_sigma", 5),
-                                                save_dir=self.save_dir,
-                                                n_jobs=self.n_jobs)
-        
-        self.Ibis_Stratigraphy.Run_MCMC_Strat();
+            if col in summary.columns:
+
+                if not np.allclose(summary[col], depth):
+
+                    raise ValueError(
+                        "Saved age and depth ordering do not match."
+                    )
+
+                break
+
+        # --------------------------------------------------
+        # Optional top-age constraint
+        # --------------------------------------------------
+
+        top_age = self.meta.get("top_age", None)
+
+        if top_age is not None:
+
+            top_error = self.meta.get("top_age_err", None)
+            top_depth = self.meta.get("top_age_depth", None)
+
+            if top_error is None or top_error <= 0:
+                raise ValueError(
+                    "Provide a positive top_age_err."
+                )
+
+            if top_depth is None:
+                top_depth = 0.0
+
+            depth = np.append(depth, top_depth)
+            depth_error = np.append(depth_error, 0.0)
+
+            ages = np.append(ages, top_age)
+            age_low = np.append(age_low, top_error)
+            age_high = np.append(age_high, top_error)
+
+        # Custom extrapolation boundaries are not implemented
+        # in the new model.
+
+        if any(
+            self.meta.get(key) is not None
+            for key in ("model_top_depth", "model_bottom_depth")
+        ):
+            raise NotImplementedError(
+                "Custom model boundaries are not yet "
+                "supported in IBIS_stratv2."
+            )
+
+        # --------------------------------------------------
+        # Initialize the new hierarchical age-depth model
+        # --------------------------------------------------
+
+        print("\nRunning IBIS Part 2")
+        print("Hierarchical stochastic age-depth model")
+
+        self.Ibis_Stratigraphy = (
+            IBIS_stratv2.AgeDepthModel(
+
+                depth=depth,
+                age=ages,
+
+                age_error_low=age_low,
+                age_error_high=age_high,
+                depth_error=depth_error,
+
+                # MCMC settings
+                chains=self.n_chains,
+                iterations=self.MCMC_Strat_samples,
+
+                burn_in=self.meta.get(
+                    "strat_burn_in",
+                    self.MCMC_Strat_samples // 2
+                ),
+
+                thin=self.meta.get("strat_thin", 5),
+
+                n_jobs=self.n_jobs,
+                seed=self.meta.get("strat_seed", 42),
+
+                # Internal stochastic grid
+                spacing=self.meta.get(
+                    "strat_spacing", 1.0
+                ),
+
+                # Hierarchical growth prior
+                rate_ref=self.meta.get("rate_ref", None),
+
+                mu_log_sd=self.meta.get(
+                    "mu_log_sd", 1.5
+                ),
+
+                tau_prior=self.meta.get(
+                    "tau_prior", 0.6
+                ),
+
+                tau_floor=self.meta.get(
+                    "tau_floor", 0.15
+                ),
+
+                corr_depth=self.meta.get(
+                    "corr_depth", None
+                )
+            )
+        )
+
+        # --------------------------------------------------
+        # Run the MCMC
+        # --------------------------------------------------
+
+        self.Ibis_Stratigraphy.run(
+            progress=progress
+        )
+
         self.Chain_strat_run = True
 
-    def Age_Model(self): 
-        if not self.Chain_strat_run: 
-            self.Run_MCMC_Strat()
+        return self.Ibis_Stratigraphy
 
-        self.age_low, self.age_high, self.age_median = self.Ibis_Stratigraphy.Get_Age_Model()
+    def Age_Model(self, n_plot=None):
 
-        return self.age_low, self.age_high, self.age_median
-
-    def Depth_Model(self): 
-        if not self.Chain_strat_run: 
-            self.Run_MCMC_Strat()
-
-        self.depth_low, self.depth_high, self.depth_median = self.Ibis_Stratigraphy.Get_Depth_Model()
-
-        return self.depth_low, self.depth_high, self.depth_median
-
-    def Get_Age_Depth_Plot(self):
         if not self.Chain_strat_run:
             self.Run_MCMC_Strat()
 
-        return self.Ibis_Stratigraphy.Get_Age_Depth_Plot_HighRes()
+        if n_plot is None:
+            n_plot = self.meta.get(
+                "strat_output_points", 2000
+            )
 
-    def Save_Age_Depth_Model(self):
+        df = self.Ibis_Stratigraphy.dataframe(
+            n_plot=n_plot,
+            max_draws=4000
+        )
+
+        self.age_depth_df = df
+
+        self.depth_grid = df["depth"].to_numpy()
+
+        # Retain compatibility with older plotting code
+        self.Ibis_Stratigraphy.depth_grid = self.depth_grid
+
+        self.age_low = df["age_low95"].to_numpy()
+        self.age_high = df["age_high95"].to_numpy()
+        self.age_median = df["age_median"].to_numpy()
+
+        return (
+            self.age_low,
+            self.age_high,
+            self.age_median
+        )
+
+    def Depth_Model(self):
+
         if not self.Chain_strat_run:
             self.Run_MCMC_Strat()
 
-        return self.Ibis_Stratigraphy.Get_HighRes_Dataframe()
+        Z = self.Ibis_Stratigraphy.posterior[
+            "dated_depth"
+        ]
+
+        Z = Z.reshape(-1, Z.shape[-1])
+
+        q = np.percentile(
+            Z, [2.5, 50, 97.5], axis=0
+        )
+
+        self.depth_low = q[0]
+        self.depth_median = q[1]
+        self.depth_high = q[2]
+
+        return (
+            self.depth_low,
+            self.depth_high,
+            self.depth_median
+        )
+
+    def Get_Age_Depth_Plot(self, **kwargs):
+
+        if not self.Chain_strat_run:
+            self.Run_MCMC_Strat()
+
+        kwargs.setdefault(
+            "n_plot",
+            self.meta.get("strat_output_points", 2000)
+        )
+
+        return self.Ibis_Stratigraphy.plot(**kwargs)
+
+    def Save_Age_Depth_Model(
+        self,
+        n_plot=None,
+        save_posterior=False
+    ):
+
+        if not self.Chain_strat_run:
+            self.Run_MCMC_Strat()
+
+        if n_plot is None:
+            n_plot = self.meta.get(
+                "strat_output_points", 2000
+            )
+
+        output_path = (
+            self.save_dir
+            / f"{self.sample_name}_ibis_age_depth_v22.csv"
+        )
+
+        df = self.Ibis_Stratigraphy.dataframe(
+            n_plot=n_plot,
+            max_draws=4000,
+            save_path=output_path
+        )
+
+        print(f"Age-depth model saved to:\n{output_path}")
+
+        if save_posterior:
+
+            self.Ibis_Stratigraphy.save_posterior(
+                self.save_dir
+                / f"{self.sample_name}_ibis_posterior_v22.npz"
+            )
+
+        return df
         
+
+    def Save_All(self,
+                n_plot=5000,
+                max_draws=4000,
+                save_posterior=True):
+
+        # Save Part 1 if it has been run
+        # in the current session
+        if self.Chain_run:
+
+            self.SaveSummary()
+            self.SaveTotalDataFrame()
+
+        # Run Part 2 if necessary
+        if not self.Chain_strat_run:
+
+            self.Run_MCMC_Strat()
+
+        model = self.Ibis_Stratigraphy
+
+        # Save high-resolution age-depth model
+        output_path = (
+            self.save_dir
+            / f"{self.sample_name}_ibis_age_depth_HighRes.csv"
+        )
+
+        df = model.dataframe(
+            n_plot=n_plot,
+            max_draws=max_draws,
+            save_path=output_path
+        )
+
+        self.age_depth_df = df
+
+        # Save growth parameters
+        model.hyperparameter_summary().to_csv(
+            self.save_dir
+            / f"{self.sample_name}_ibis_growth_parameters.csv"
+        )
+
+        # Save MCMC diagnostics
+        model.diagnostics().to_csv(
+            self.save_dir
+            / f"{self.sample_name}_ibis_strat_diagnostics.csv",
+            index=False
+        )
+
+        model.acceptance().to_csv(
+            self.save_dir
+            / f"{self.sample_name}_ibis_strat_acceptance.csv"
+        )
+
+        # Save complete posterior
+        if save_posterior:
+
+            model.save_posterior(
+                self.save_dir
+                / f"{self.sample_name}_ibis_posterior_v22.npz"
+            )
+
+        print("\nIBIS results saved to:")
+        print(self.save_dir)
+
+        return df

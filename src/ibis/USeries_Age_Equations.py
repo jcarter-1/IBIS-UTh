@@ -48,12 +48,9 @@ class USeries_ages:
         return t_solution[0]
 
 
-    def U_ages(self, age_guess = 1e4):
-        """
-        Calculate U-series ages for multiple sets of initial conditions using a vectorized approach.
-        """
-        U_series_ages = np.array([self.Age_solver(age_guess) for _ in range(len(self.r08))])
-        return U_series_ages
+    def U_ages(self, age_guess=1e4):
+
+        return self.U_ages_all(age_guess)
 
 
     def Age_Equation_all(self, age, r08_i, r48_i): 

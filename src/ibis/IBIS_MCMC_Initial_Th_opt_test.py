@@ -164,7 +164,9 @@ class IBIS_MCMC:
         self.store_thin = int(store_thin)
         # depths + order (shallow->deep)
         self.depths = np.asarray(self.data['Depths'].values, float)
-        self._depth_order = np.argsort(self.depths)
+        self._depth_order = np.argsort(
+            self.depths,
+            kind="stable")
         self.depths = self.depths[self._depth_order]
         self.print_diagnostics = print_diagnostics
         self.Age_Minimum = float(self.meta.get("age_minimum", 0.0))
@@ -252,7 +254,6 @@ class IBIS_MCMC:
             self._pairs_by_idx[k] = np.where((I == k) | (J == k))[0]
 
         # adjacent pairs (for hard/hinge checks)
-        self._depth_order = np.argsort(self.depths)
         self._adj_I = self._depth_order[:-1]
         self._adj_J = self._depth_order[1:]
         self._adj_sigma = np.hypot(errs[self._adj_I], errs[self._adj_J])
@@ -1490,18 +1491,7 @@ class IBIS_MCMC:
 
         # ============================================================
         # 2. FULL covariance between EVERYTHING
-        #
-        # Ordering is:
-        #
-        # H001_age
-        # H001_Th0
-        # H001_U234_238
-        # ...
-        # H002_age
-        # H002_Th0
-        # ...
         # ============================================================
-
         full_columns = []
         full_labels = []
 
@@ -1728,8 +1718,8 @@ class IBIS_MCMC:
         Th0_c, (Th0_lo68, Th0_hi68), (Th0_lo95, Th0_hi95), Th0_sigma = self.Get_Initial_Thoriums()
 
         df_all = pd.DataFrame({
-            "Depth_Meas"     : self.data["Depths"].values,
-            "Depth_Meas_err" : self.data["Depths_err"].values,
+                        "Depth_Meas": self.depths,
+                        "Depth_Meas_err": self.Depths_err[self._depth_order],
 
             "age"            : age_c,
             "age_lo68"       : age_lo68,
